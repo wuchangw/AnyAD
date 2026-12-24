@@ -101,6 +101,7 @@ class INP_Former(nn.Module):
             remove_class_token=False,
             encoder_require_grad_layer=[],
             prototype_token=None,
+            use_alignment_adapter=False,
     ) -> None:
         super(INP_Former, self).__init__()
         self.encoder = encoder
@@ -113,9 +114,30 @@ class INP_Former(nn.Module):
         self.remove_class_token = remove_class_token
         self.encoder_require_grad_layer = encoder_require_grad_layer
         self.prototype_token = prototype_token[0]
+        self.alignment_adapter = None
+        if use_alignment_adapter:
+            self._init_alignment_adapter()
 
         if not hasattr(self.encoder, 'num_register_tokens'):
             self.encoder.num_register_tokens = 0
+
+    def _init_alignment_adapter(self):
+        dim = self.prototype_token.shape[-1]
+        self.alignment_adapter = nn.Conv2d(
+            dim, dim, kernel_size=1,
+            device=self.prototype_token.device, dtype=self.prototype_token.dtype,
+        )
+        nn.init.dirac_(self.alignment_adapter.weight)
+        nn.init.zeros_(self.alignment_adapter.bias)
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
+                              missing_keys, unexpected_keys, error_msgs):
+        # Older checkpoints use the original decoder path. New checkpoints
+        # activate the trained adapter even in callers using the default constructor.
+        if self.alignment_adapter is None and prefix + "alignment_adapter.weight" in state_dict:
+            self._init_alignment_adapter()
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict,
+                                      missing_keys, unexpected_keys, error_msgs)
 
     def gather_loss(self, query, keys):
         self.distribution = 1. - F.cosine_similarity(query.unsqueeze(2), keys.unsqueeze(1), dim=-1)
@@ -124,7 +146,7 @@ class INP_Former(nn.Module):
         return gather_loss
 
 
-    def forward(self, x):
+    def forward(self, x, return_alignment_feature=False):
         x = self.encoder.prepare_tokens(x)
         B, L, _ = x.shape
         en_list = []
@@ -152,6 +174,19 @@ class INP_Former(nn.Module):
             agg_prototype = blk(agg_prototype.unsqueeze(0).repeat((B, 1, 1)), x)
         g_loss = self.gather_loss(x, agg_prototype)
 
+        if self.alignment_adapter is not None:
+            alignment_layers = self.fuse_layer_encoder[-1]
+            patch_count = side * side
+            alignment_tokens = self.fuse_feature([en_list[idx] for idx in alignment_layers])
+            alignment_tokens = alignment_tokens[:, -patch_count:]
+            raw_feature = alignment_tokens.transpose(1, 2).reshape(B, -1, side, side)
+            aligned_feature = self.alignment_adapter(raw_feature)
+            # Replace this group's share of the decoder input while keeping
+            # the reconstruction targets and any non-patch tokens unchanged.
+            correction = (aligned_feature - raw_feature).flatten(2).transpose(1, 2)
+            patch_tokens = x[:, -patch_count:] + correction * (len(alignment_layers) / len(en_list))
+            x = torch.cat((x[:, :-patch_count], patch_tokens), dim=1)
+
         for i, blk in enumerate(self.bottleneck):
             x = blk(x)
 
@@ -170,6 +205,10 @@ class INP_Former(nn.Module):
 
         en = [e.permute(0, 2, 1).reshape([x.shape[0], -1, side, side]).contiguous() for e in en]
         de = [d.permute(0, 2, 1).reshape([x.shape[0], -1, side, side]).contiguous() for d in de]
+        if return_alignment_feature:
+            if self.alignment_adapter is None:
+                raise RuntimeError("return_alignment_feature requires an alignment adapter")
+            return en, de, g_loss, aligned_feature
         return en, de, g_loss
 
     def fuse_feature(self, feat_list):

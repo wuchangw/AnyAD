@@ -62,13 +62,13 @@ class ModalityMasker:
     def mask_modalities(self, img_3ch):
         """
         根据设定的组合掩码模态
-        img_3ch: (B, C, H, W) 三通道图像，通道顺序为[flair, t1, t2]
+        img_3ch: (C, H, W) or (B, C, H, W), channels [flair, t1, t2]
         返回: 掩码后的图像
         """
         masked_img = img_3ch.clone()
         for i, mask in enumerate(self.combination):
             if mask == 0:  # 掩码该模态
-                masked_img[:, i] = 0.0  # 将该模态置为0
+                masked_img[..., i, :, :] = 0.0  # 将该模态置为0
         return masked_img
 
 

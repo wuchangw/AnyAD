@@ -62,13 +62,13 @@ class ModalityMasker:
     def mask_modalities(self, img_3ch):
         """
         根据设定的组合掩码模态
-        img_3ch: (B, C, H, W) 三通道图像，通道顺序为[flair, t1, t2]
+        img_3ch: (C, H, W) or (B, C, H, W), channels [flair, t1, t2]
         返回: 掩码后的图像
         """
         masked_img = img_3ch.clone()
         for i, mask in enumerate(self.combination):
             if mask == 0:  # 掩码该模态
-                masked_img[:, i] = 0.0  # 将该模态置为0
+                masked_img[..., i, :, :] = 0.0  # 将该模态置为0
         return masked_img
 
 
@@ -257,7 +257,8 @@ def main(args):
         target_layers=target_layers, remove_class_token=True,
         fuse_layer_encoder=fuse_layer_encoder,
         fuse_layer_decoder=fuse_layer_decoder,
-        prototype_token=INP
+        prototype_token=INP,
+        use_alignment_adapter=args.phase == 'train',
     ).to(device)
 
     if args.phase == 'train':
@@ -272,8 +273,15 @@ def main(args):
                 nn.init.constant_(m.bias, 0)
                 nn.init.constant_(m.weight, 1.0)
 
+        alignment_adapter = model.alignment_adapter
+        use_distribution_loss = args.dist_lambda > 0
+        parameter_groups = [
+            {'params': trainable.parameters()},
+            {'params': alignment_adapter.parameters()},
+        ]
+
         optimizer = StableAdamW(
-            [{'params': trainable.parameters()}],
+            parameter_groups,
             lr=1e-3, betas=(0.9, 0.999), weight_decay=1e-4, amsgrad=True, eps=1e-10
         )
         lr_scheduler = WarmCosineScheduler(
@@ -281,24 +289,22 @@ def main(args):
             total_iters=args.total_epochs * len(train_dataloader), warmup_iters=100
         )
 
-        print_fn("Precomputing full modality feature statistics...")
-        model.eval()
-        all_features = []
+        if use_distribution_loss:
+            print_fn("Precomputing full modality feature statistics...")
+            model.eval()
+            all_features = []
 
-        precompute_loader = DataLoader(train_data, batch_size=args.batch_size, shuffle=False, num_workers=4)
+            precompute_loader = DataLoader(train_data, batch_size=args.batch_size, shuffle=False, num_workers=4)
 
-        with torch.no_grad():
-            for img, _, _, _ in tqdm(precompute_loader, desc="Precomputing", ncols=80):
-                img = img.to(device)
-                en, de, g_loss = model(img)
-                b, c, h, w = (en[1]).shape
-                flattened_en = (en[1]).view(b, c, -1)  # [B, C, H*W]
-                all_features.append(flattened_en)
+            with torch.no_grad():
+                for img, _, _, _ in tqdm(precompute_loader, desc="Precomputing", ncols=80):
+                    img = img.to(device)
+                    en, de, g_loss = model(img)
+                    all_features.append(en[-1].flatten(2))
 
-        all_features = torch.cat(all_features, dim=0)  # [N, C, H*W]
-        target_mean = all_features.mean(dim=(0, 2))  # 统计全模态均值
-        target_std = all_features.std(dim=(0, 2))  # 统计全模态方差
-
+            all_features = torch.cat(all_features, dim=0)  # [N, C, H*W]
+            target_mean = all_features.mean(dim=(0, 2))  # 统计全模态均值
+            target_std = all_features.std(dim=(0, 2))  # 统计全模态方差
 
         # 训练循环
         best_ap = 0.0
@@ -314,32 +320,36 @@ def main(args):
             dist_loss_list = []
             for img, _, _, _ in tqdm(train_dataloader, ncols=80):
                 img = img.to(device)
-                en, de, g_loss = model(img)
+                if use_distribution_loss:
+                    en, de, g_loss, aligned_feature = model(img, return_alignment_feature=True)
+                else:
+                    en, de, g_loss = model(img)
 
-                b, c, h, w = (en[1]).shape
-                current_flattened = (en[1]).view(b, c, -1)
-                current_mean = current_flattened.mean(dim=(0, 2))  # 统计当前模态均值
-                current_std = current_flattened.std(dim=(0, 2))  # 统计当前模态方差
+                loss = global_cosine_hm_adaptive(en, de, y=3) + 0.2 * g_loss
+                if use_distribution_loss:
+                    current_flattened = aligned_feature.flatten(2)
+                    current_mean = current_flattened.mean(dim=(0, 2))
+                    current_std = current_flattened.std(dim=(0, 2))
+                    distribution_loss = (
+                        nn.functional.mse_loss(current_mean, target_mean)
+                        + nn.functional.mse_loss(current_std, target_std)
+                    )
+                    loss = loss + args.dist_lambda * distribution_loss
+                    dist_loss_list.append(distribution_loss.detach())
 
-                # 使用MSE让当前统计量(缺)靠近目标统计量（全）
-                dist_loss_mean = nn.functional.mse_loss(current_mean, target_mean)
-                dist_loss_std = nn.functional.mse_loss(current_std, target_std)
-                distribution_loss = dist_loss_mean + dist_loss_std
-                # ------------------------------------
-
-                reconstruction_loss = global_cosine_hm_adaptive(en, de, y=3) + 0.2 * g_loss
-                loss = reconstruction_loss + 0.4 * distribution_loss
-
-                optimizer.zero_grad()
+                optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 nn.utils.clip_grad_norm(trainable.parameters(), max_norm=0.1)
+                # Clip the shared adapter separately from the other trainable parameters.
+                nn.utils.clip_grad_norm(alignment_adapter.parameters(), max_norm=0.1)
                 optimizer.step()
                 lr_scheduler.step()
                 loss_list.append(loss.item())
-                dist_loss_list.append(distribution_loss.item())  # 记录分布损失
 
-            print_fn(
-                f'epoch [{epoch + 1}/{args.total_epochs}], Total Loss:{np.mean(loss_list):.4f}, Dist Loss:{np.mean(dist_loss_list):.4f}')
+            message = f'epoch [{epoch + 1}/{args.total_epochs}], Total Loss:{np.mean(loss_list):.4f}'
+            if dist_loss_list:
+                message += f', Dist Loss:{torch.stack(dist_loss_list).mean().item():.4f}'
+            print_fn(message)
 
             if (epoch + 1) % 1 == 0:
                 results = evaluation_batch(model, test_dataloader, device, max_ratio=0.01, resize_mask=256)
@@ -392,7 +402,6 @@ if __name__ == '__main__':
     parser.add_argument('--modalities', nargs='+', default=['flair', 't1', 't2'],
                         help='List of modalities to use (e.g., --modalities flair t1 t2)')
     parser.add_argument('--combination_id', type=int, default=1, help='Modality combination ID (1-7)')
-    args = parser.parse_args()
     # 模型参数
     parser.add_argument('--encoder', type=str, default='dinov2reg_vit_base_14',
                         help='Encoder architecture')
@@ -404,13 +413,15 @@ if __name__ == '__main__':
     parser.add_argument('--batch_size', type=int, default=16)
     parser.add_argument('--total_epochs', type=int, default=300)
     parser.add_argument('--phase', type=str, default='test', choices=['train', 'test'])
-    parser.add_argument('--dist_lambda', type=float, default=0.2, help='Weight for the distribution alignment loss')
+    parser.add_argument('--dist_lambda', type=float, default=0.2, help='Weight for the distribution alignment loss (0 disables it)')
 
     # 保存参数
     parser.add_argument('--save_dir', type=str, default='./result_in_Brats2018_dist0.2')
     parser.add_argument('--save_name', type=str, default='Mult_class_INPFormer')
 
     args = parser.parse_args()
+    if not np.isfinite(args.dist_lambda) or args.dist_lambda < 0:
+        parser.error('--dist_lambda must be finite and nonnegative')
 
     # 初始化日志
     logger = get_logger(args.save_name, os.path.join(args.save_dir, args.save_name))
